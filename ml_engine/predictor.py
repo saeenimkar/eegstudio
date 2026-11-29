@@ -19,7 +19,6 @@ DEFAULT_CLASSES = [
 
 
 def _build_feature_vector(features_dict, n_features=180, fallback=None):
-    """Build a 2D feature array of shape (1, n_features) from extracted features."""
     if fallback is not None and len(fallback) == n_features:
         vec = np.array(fallback, dtype=float).copy()
     else:
@@ -42,6 +41,32 @@ def _build_feature_vector(features_dict, n_features=180, fallback=None):
     return vec.reshape(1, -1)
 
 
+def _find_estimators_and_scalers(obj, found_pairs=None):
+    """Recursively collect (scaler_or_none, estimator_with_predict_proba) pairs."""
+    if found_pairs is None:
+        found_pairs = []
+
+    if hasattr(obj, "predict_proba"):
+        found_pairs.append((None, obj))
+    elif isinstance(obj, dict):
+        raw_scaler = obj.get("raw_scaler")
+        clf_raw = obj.get("clf_raw")
+        den_scaler = obj.get("den_scaler")
+        clf_den = obj.get("clf_den")
+
+        if clf_raw is not None and hasattr(clf_raw, "predict_proba"):
+            found_pairs.append((raw_scaler, clf_raw))
+        if clf_den is not None and hasattr(clf_den, "predict_proba"):
+            found_pairs.append((den_scaler, clf_den))
+
+        if not found_pairs:
+            for val in obj.values():
+                if hasattr(val, "predict_proba") or isinstance(val, dict):
+                    _find_estimators_and_scalers(val, found_pairs)
+
+    return found_pairs
+
+
 def predict_from_features(features_dict):
     """Run real inference using the saved HistGradientBoosting bundle."""
     if not os.path.exists(MODEL_PATH):
@@ -53,33 +78,34 @@ def predict_from_features(features_dict):
         }
 
     bundle = joblib.load(MODEL_PATH)
-    class_labels_map = bundle.get("class_labels", {0: "CTL", 1: "PD", 2: "AD", 3: "FTD"})
-    x_median = bundle.get("x_all_median")
+    class_labels_map = (
+        bundle.get("class_labels", {0: "CTL", 1: "PD", 2: "AD", 3: "FTD"})
+        if isinstance(bundle, dict)
+        else {0: "CTL", 1: "PD", 2: "AD", 3: "FTD"}
+    )
+    x_median = bundle.get("x_all_median") if isinstance(bundle, dict) else None
 
-    raw_scaler = bundle.get("raw_scaler")
-    clf_raw = bundle.get("clf_raw")
-    den_scaler = bundle.get("den_scaler")
-    clf_den = bundle.get("clf_den")
+    pairs = _find_estimators_and_scalers(bundle)
+    if not pairs:
+        return {
+            "mode": "DEMO",
+            "predicted_class": "No Classifier With predict_proba",
+            "probabilities": {cls: 0.0 for cls in DEFAULT_CLASSES},
+            "note": "Loaded artifact did not contain a fitted estimator supporting predict_proba.",
+        }
 
-    n_features = getattr(clf_raw, "n_features_in_", None) or getattr(clf_den, "n_features_in_", None) or 180
+    n_features = 180
+    for _, est in pairs:
+        if hasattr(est, "n_features_in_"):
+            n_features = int(est.n_features_in_)
+            break
+
     X_vec = _build_feature_vector(features_dict, n_features=n_features, fallback=x_median)
 
     prob_arrays = []
-    if clf_raw is not None and hasattr(clf_raw, "predict_proba"):
-        X_raw = raw_scaler.transform(X_vec) if raw_scaler is not None else X_vec
-        prob_arrays.append(clf_raw.predict_proba(X_raw)[0])
-
-    if clf_den is not None and hasattr(clf_den, "predict_proba"):
-        X_den = den_scaler.transform(X_vec) if den_scaler is not None else X_vec
-        prob_arrays.append(clf_den.predict_proba(X_den)[0])
-
-    if not prob_arrays:
-        return {
-            "mode": "DEMO",
-            "predicted_class": "Missing Classifier in Bundle",
-            "probabilities": {cls: 0.0 for cls in DEFAULT_CLASSES},
-            "note": "Bundle loaded, but clf_raw / clf_den with predict_proba was not found.",
-        }
+    for scaler, est in pairs:
+        X_in = scaler.transform(X_vec) if (scaler is not None and hasattr(scaler, "transform")) else X_vec
+        prob_arrays.append(est.predict_proba(X_in)[0])
 
     probs = np.mean(prob_arrays, axis=0)
     pred_idx = int(np.argmax(probs))

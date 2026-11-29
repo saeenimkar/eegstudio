@@ -2,7 +2,6 @@ import streamlit as st
 
 
 def apply_styles():
-    """Apply clean research styling to EEGstudio."""
     st.markdown(
         """
         <style>
@@ -22,7 +21,6 @@ def apply_styles():
 
 
 def render_cleaning_banner(step_label="Cleaning & filtering raw EEG signal..."):
-    """Render a clean signal-cleaning graphic while processing runs."""
     st.markdown(
         f"""
         <div style="
